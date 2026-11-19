@@ -1,0 +1,5 @@
+2026-03-14 10:20:00 sshd[9004]: Failed password for jsmith from 198.51.100.77 port 46457 ssh2
+2026-03-14 10:20:20 sshd[1832]: Failed password for jsmith from 198.51.100.77 port 36048 ssh2
+2026-03-14 10:20:40 sshd[7939]: Failed password for jsmith from 198.51.100.77 port 48132 ssh2
+2026-03-14 10:21:00 sshd[1722]: Failed password for jsmith from 198.51.100.77 port 30232 ssh2
+2026-03-14 10:21:50 sshd[6464]: Accepted password for jsmith from 198.51.100.77 port 38573 ssh2

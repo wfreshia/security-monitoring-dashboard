@@ -1,0 +1,4 @@
+2026-03-14 02:14:00 sshd[8041]: Accepted password for svc_backup from 192.0.2.200 port 38352 ssh2
+2026-03-14 02:47:00 sshd[1685]: Accepted password for svc_backup from 192.0.2.200 port 50202 ssh2
+2026-03-14 03:31:00 sshd[6974]: Accepted password for svc_backup from 192.0.2.200 port 32614 ssh2
+2026-03-14 04:05:00 sshd[6862]: Accepted password for dave from 192.0.2.13 port 43767 ssh2

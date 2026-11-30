@@ -1,328 +1,246 @@
 """
-Detection rules.
+Detection engine: turns a DataFrame of parsed events into a list of Alerts.
 
-Each rule is a function:   events DataFrame  ->  list[Alert]
+Every rule is a pure function: DataFrame in, list[Alert] out. No I/O, no
+global state, so each rule is trivial to unit test and to tune via
+config/detection_rules.py.
 
-Rules never touch the database or the UI, so they can be tested with a tiny
-hand-made DataFrame. Thresholds come from config/detection_rules.py but can
-be overridden through keyword arguments (handy in tests).
+Rules
+  R1  brute_force_ip         many failures from one IP in a short window
+  R2  account_targeting      many failures against one account (any IPs)
+  R3  success_after_failure  successful login right after repeated failures
+  R4a multi_account_ip       one IP failing against many different accounts
+  R4b off_hours_login        successful login during off-hours
 
-Expected DataFrame columns: timestamp (datetime), source_ip, username,
-event_type, status ("success" | "failure"), raw_line.
+Overlap is intentional: one brute-force run can legitimately raise R1 and
+R4a together, because the rules answer different questions.
 """
-from datetime import datetime, timedelta
+from dataclasses import asdict, dataclass
+from datetime import timedelta
 
 import pandas as pd
 
 from config import detection_rules as cfg
-from detection.models import Alert, Category, Severity, create_alert
+from config.settings import SEVERITY_ORDER
+
+MAX_EVIDENCE_LINES = 10  # raw log lines attached to each alert
+
+ALERT_COLUMNS = [
+    "rule_id", "rule_name", "severity", "source_ip", "username",
+    "first_seen", "last_seen", "event_count", "description",
+    "recommendation", "evidence",
+]
 
 
-# --------------------------------------------------------------------------
-# Helpers
-# --------------------------------------------------------------------------
-def find_bursts(timestamps: list, threshold: int, window: timedelta) -> list[tuple[int, int]]:
+@dataclass(frozen=True)
+class Alert:
+    """One detection finding."""
+    rule_id: str
+    rule_name: str
+    severity: str                 # Critical | High | Medium | Low
+    source_ip: str | None
+    username: str | None
+    first_seen: pd.Timestamp
+    last_seen: pd.Timestamp
+    event_count: int
+    description: str
+    recommendation: str
+    evidence: tuple[str, ...] = ()
+
+
+# --- helpers ---------------------------------------------------------------
+
+def _find_episodes(times: list, threshold: int, window: timedelta) -> list[tuple[int, int]]:
     """
-    Sliding-window burst finder.
+    Sliding-window detector over a sorted list of timestamps.
 
-    `timestamps` must be sorted. Returns (start_index, end_index) pairs,
-    inclusive, for every burst: a start event followed by at least
-    `threshold` events (itself included) within `window`.
-
-    Two pointers walk the list: `i` marks the window start, `j` the window end.
-    Once a burst is found we extend it while the attack keeps going (each next
-    event within `window` of the previous one), then resume after it. That way
-    one sustained attack produces ONE alert, not hundreds.
+    Returns (start, end) index ranges (inclusive). A range is an "episode":
+    a run of events in which every window of length `window` ending at some
+    event contains at least `threshold` events. Overlapping windows are merged,
+    so a long attack produces ONE alert, not one per event.
     """
-    bursts = []
-    n = len(timestamps)
-    i = 0
-    while i < n:
-        j = i
-        while j + 1 < n and timestamps[j + 1] - timestamps[i] <= window:
-            j += 1
-        if j - i + 1 >= threshold:
-            while j + 1 < n and timestamps[j + 1] - timestamps[j] <= window:
-                j += 1
-            bursts.append((i, j))
-            i = j + 1
-        else:
-            i += 1
-    return bursts
-
-
-def _summarize(values) -> str:
-    """The value itself if all identical, otherwise 'multiple (N)'."""
-    unique = sorted({str(v) for v in values})
-    return unique[0] if len(unique) == 1 else f"multiple ({len(unique)})"
-
-
-def _preview(values, limit: int = 5) -> str:
-    """Comma-separated unique values, truncated: 'a, b, c (+2 more)'."""
-    unique = sorted({str(v) for v in values})
-    text = ", ".join(unique[:limit])
-    extra = len(unique) - limit
-    return f"{text} (+{extra} more)" if extra > 0 else text
-
-
-def _duration(delta: timedelta) -> str:
-    seconds = int(delta.total_seconds())
-    minutes, secs = divmod(seconds, 60)
-    return f"{minutes}m {secs:02d}s" if minutes else f"{secs}s"
-
-
-def _py(ts) -> datetime:
-    """pandas Timestamp -> plain datetime."""
-    return ts.to_pydatetime()
-
-
-# --------------------------------------------------------------------------
-# Rule 1: brute force from a single IP
-# --------------------------------------------------------------------------
-def detect_brute_force_by_ip(
-    events: pd.DataFrame,
-    threshold: int = cfg.BRUTE_FORCE_IP_THRESHOLD,
-    window_minutes: int = cfg.BRUTE_FORCE_IP_WINDOW_MINUTES,
-) -> list[Alert]:
-    window = timedelta(minutes=window_minutes)
-    failures = events[events["status"] == "failure"]
-    alerts = []
-
-    for ip, group in failures.groupby("source_ip"):
-        group = group.sort_values("timestamp").reset_index(drop=True)
-        for start, end in find_bursts(group["timestamp"].tolist(), threshold, window):
-            burst = group.iloc[start:end + 1]
-            count = len(burst)
-            users = burst["username"].tolist()
-            span = burst["timestamp"].iloc[-1] - burst["timestamp"].iloc[0]
-            invalid = int((burst["event_type"] == "login_failed_invalid_user").sum())
-
-            description = (
-                f"{count} failed logins from {ip} within {_duration(span)}, "
-                f"targeting {len(set(users))} account(s): {_preview(users)}."
-            )
-            if invalid:
-                description += f" {invalid} attempt(s) used nonexistent usernames."
-
-            alerts.append(create_alert(
-                category=Category.BRUTE_FORCE_IP,
-                source_ip=str(ip),
-                username=_summarize(users),
-                timestamp=_py(burst["timestamp"].iloc[0]),
-                severity=(Severity.HIGH if count >= cfg.HIGH_SEVERITY_FAILURE_COUNT
-                          else Severity.MEDIUM),
-                description=description,
-                recommended_action=(
-                    "Block or rate-limit the source IP at the firewall, enable account "
-                    "lockout, and check whether any login from this IP succeeded."
-                ),
-                event_count=count,
-            ))
-    return alerts
-
-
-# --------------------------------------------------------------------------
-# Rule 2: many failures against one account
-# --------------------------------------------------------------------------
-def detect_account_attack(
-    events: pd.DataFrame,
-    threshold: int = cfg.ACCOUNT_ATTACK_THRESHOLD,
-    window_minutes: int = cfg.ACCOUNT_ATTACK_WINDOW_MINUTES,
-) -> list[Alert]:
-    window = timedelta(minutes=window_minutes)
-    failures = events[events["status"] == "failure"]
-    alerts = []
-
-    for user, group in failures.groupby("username"):
-        group = group.sort_values("timestamp").reset_index(drop=True)
-        for start, end in find_bursts(group["timestamp"].tolist(), threshold, window):
-            burst = group.iloc[start:end + 1]
-            count = len(burst)
-            ips = burst["source_ip"].tolist()
-            n_ips = len(set(ips))
-            span = burst["timestamp"].iloc[-1] - burst["timestamp"].iloc[0]
-
-            description = (
-                f"{count} failed logins against account '{user}' within "
-                f"{_duration(span)}, from {n_ips} source IP(s): {_preview(ips)}."
-            )
-            if n_ips > 1:
-                description += " Attempts spread across IPs can evade per-IP rules."
-
-            alerts.append(create_alert(
-                category=Category.ACCOUNT_ATTACK,
-                source_ip=_summarize(ips),
-                username=str(user),
-                timestamp=_py(burst["timestamp"].iloc[0]),
-                severity=(Severity.HIGH if count >= cfg.HIGH_SEVERITY_FAILURE_COUNT
-                          else Severity.MEDIUM),
-                description=description,
-                recommended_action=(
-                    "Lock or force a password reset on the account, require MFA, "
-                    "and review the source IPs for further activity."
-                ),
-                event_count=count,
-            ))
-    return alerts
-
-
-# --------------------------------------------------------------------------
-# Rule 3: success after repeated failures
-# --------------------------------------------------------------------------
-def detect_success_after_failures(
-    events: pd.DataFrame,
-    threshold: int = cfg.SUCCESS_AFTER_FAILURE_THRESHOLD,
-    window_minutes: int = cfg.SUCCESS_AFTER_FAILURE_WINDOW_MINUTES,
-) -> list[Alert]:
-    """
-    For each successful login, look back `window_minutes` for failures from
-    the same IP OR against the same account. Enough of them => the attacker
-    probably guessed correctly. This is the highest-risk pattern.
-    """
-    window = timedelta(minutes=window_minutes)
-    ordered = events.sort_values("timestamp").reset_index(drop=True)
-    failures = ordered[ordered["status"] == "failure"].reset_index(drop=True)
-    successes = ordered[ordered["status"] == "success"]
-    alerts = []
-    last_alert: dict[tuple[str, str], pd.Timestamp] = {}
-
-    for row in successes.itertuples(index=False):
-        t = row.timestamp
-        # failures is sorted by time, so binary search finds the look-back
-        # slice instantly instead of scanning every failure for every success.
-        lo = failures["timestamp"].searchsorted(t - window, side="left")
-        hi = failures["timestamp"].searchsorted(t, side="right")
-        recent = failures.iloc[lo:hi]
-
-        same_ip = recent["source_ip"] == row.source_ip
-        same_user = recent["username"] == row.username
-        related = recent[same_ip | same_user]
-        if len(related) < threshold:
-            continue
-
-        # One alert per (ip, user) per window, not one per successful login.
-        key = (row.source_ip, row.username)
-        if key in last_alert and t - last_alert[key] <= window:
-            continue
-        last_alert[key] = t
-
-        alerts.append(create_alert(
-            category=Category.SUCCESS_AFTER_FAILURES,
-            source_ip=row.source_ip,
-            username=row.username,
-            timestamp=_py(t),
-            severity=Severity.CRITICAL,
-            description=(
-                f"Successful login for '{row.username}' from {row.source_ip} followed "
-                f"{len(related)} failed attempts in the preceding {window_minutes} minutes "
-                f"({int(same_ip.sum())} from the same IP, {int(same_user.sum())} against "
-                f"the same account). The account may be compromised."
-            ),
-            recommended_action=(
-                "Treat the account as compromised: terminate active sessions, force a "
-                "password reset, enable MFA, and review all activity after this login."
-            ),
-            event_count=len(related) + 1,
-        ))
-    return alerts
-
-
-# --------------------------------------------------------------------------
-# Rule 4a: one IP touching many accounts (password spraying)
-# --------------------------------------------------------------------------
-def detect_multi_account_ip(
-    events: pd.DataFrame,
-    threshold: int = cfg.MULTI_ACCOUNT_IP_THRESHOLD,
-    window_minutes: int = cfg.MULTI_ACCOUNT_IP_WINDOW_MINUTES,
-) -> list[Alert]:
-    """
-    Password spraying: instead of many passwords against one account (which
-    triggers lockouts), the attacker tries one or two common passwords against
-    MANY accounts. Each account sees only one failure, so per-account rules
-    stay silent; the pattern is only visible from the IP's point of view.
-    """
-    window = timedelta(minutes=window_minutes)
-    alerts = []
-
-    for ip, group in events.groupby("source_ip"):
-        group = group.sort_values("timestamp").reset_index(drop=True)
-        times = group["timestamp"].tolist()
-        users = group["username"].tolist()
-        n = len(times)
-        i = 0
-        while i < n:
-            j = i
-            while j + 1 < n and times[j + 1] - times[i] <= window:
-                j += 1
-            distinct = set(users[i:j + 1])
-            if len(distinct) >= threshold:
-                failed = int((group["status"].iloc[i:j + 1] == "failure").sum())
-                alerts.append(create_alert(
-                    category=Category.PASSWORD_SPRAYING,
-                    source_ip=str(ip),
-                    username=f"multiple ({len(distinct)})",
-                    timestamp=_py(times[i]),
-                    severity=(Severity.HIGH if len(distinct) >= cfg.HIGH_SEVERITY_ACCOUNT_COUNT
-                              else Severity.MEDIUM),
-                    description=(
-                        f"{ip} attempted {len(distinct)} different accounts within "
-                        f"{_duration(times[j] - times[i])} ({failed} failures): "
-                        f"{_preview(distinct)}. Consistent with password spraying."
-                    ),
-                    recommended_action=(
-                        "Block the source IP, enforce MFA, check for weak or shared "
-                        "passwords, and review whether any of these accounts logged in "
-                        "successfully."
-                    ),
-                    event_count=j - i + 1,
-                ))
-                i = j + 1
+    episodes: list[tuple[int, int]] = []
+    start = 0
+    for end in range(len(times)):
+        while times[end] - times[start] > window:
+            start += 1
+        if end - start + 1 >= threshold:
+            if episodes and start <= episodes[-1][1]:
+                episodes[-1] = (episodes[-1][0], end)   # extend current episode
             else:
-                i += 1
+                episodes.append((start, end))
+    return episodes
+
+
+def _evidence(rows: pd.DataFrame) -> tuple[str, ...]:
+    return tuple(rows["raw_line"].head(MAX_EVIDENCE_LINES))
+
+
+def _failures(events: pd.DataFrame) -> pd.DataFrame:
+    return events[events["status"] == "failure"].sort_values("timestamp", kind="stable")
+
+
+def _minutes(n: int) -> timedelta:
+    return timedelta(minutes=n)
+
+
+# --- rules -----------------------------------------------------------------
+
+def detect_brute_force_ip(events: pd.DataFrame) -> list[Alert]:
+    """R1: >= N failed logins from one IP inside the window."""
+    alerts = []
+    window = _minutes(cfg.BRUTE_FORCE_IP_WINDOW_MINUTES)
+    for ip, group in _failures(events).groupby("source_ip"):
+        group = group.reset_index(drop=True)
+        for start, end in _find_episodes(list(group["timestamp"]), cfg.BRUTE_FORCE_IP_THRESHOLD, window):
+            rows = group.iloc[start:end + 1]
+            count = len(rows)
+            users = rows["username"].nunique()
+            severity = "Critical" if count >= cfg.BRUTE_FORCE_CRITICAL_COUNT else "High"
+            alerts.append(Alert(
+                rule_id="R1", rule_name="Brute-force login attempts", severity=severity,
+                source_ip=ip, username=None,
+                first_seen=rows["timestamp"].iloc[0], last_seen=rows["timestamp"].iloc[-1],
+                event_count=count,
+                description=(f"{count} failed logins from {ip} against {users} account(s) "
+                             f"within a {cfg.BRUTE_FORCE_IP_WINDOW_MINUTES}-minute window."),
+                recommendation="Block or rate-limit the source IP and review whether any login from it succeeded.",
+                evidence=_evidence(rows),
+            ))
     return alerts
 
 
-# --------------------------------------------------------------------------
-# Rule 4b: off-hours logins
-# --------------------------------------------------------------------------
-def detect_off_hours_logins(
-    events: pd.DataFrame,
-    start_hour: int = cfg.OFF_HOURS_START,
-    end_hour: int = cfg.OFF_HOURS_END,
-) -> list[Alert]:
-    """
-    Successful logins between start_hour (inclusive) and end_hour (exclusive).
-    Low severity on its own: it is context, not proof. A nightly backup
-    service account will trip this legitimately (a false positive), which is
-    where a real deployment would add an allow-list.
-    """
-    successes = events[events["status"] == "success"]
-    hours = successes["timestamp"].dt.hour
-    off = successes[(hours >= start_hour) & (hours < end_hour)]
-    if off.empty:
-        return []
-
-    off = off.assign(day=off["timestamp"].dt.normalize())
+def detect_account_targeting(events: pd.DataFrame) -> list[Alert]:
+    """R2: >= N failed logins against one account inside the window, from any IPs."""
     alerts = []
-    for (user, ip, _day), group in off.groupby(["username", "source_ip", "day"]):
-        group = group.sort_values("timestamp")
-        count = len(group)
-        times = ", ".join(t.strftime("%H:%M") for t in group["timestamp"])
-        alerts.append(create_alert(
-            category=Category.OFF_HOURS,
-            source_ip=str(ip),
-            username=str(user),
-            timestamp=_py(group["timestamp"].iloc[0]),
-            severity=Severity.LOW,
-            description=(
-                f"{count} successful login(s) for '{user}' from {ip} between "
-                f"{start_hour:02d}:00 and {end_hour:02d}:00 (at {times}), outside "
-                f"normal working hours."
-            ),
-            recommended_action=(
-                "Confirm with the account owner that this was expected. If it is a "
-                "scheduled service account, add it to an allow-list."
-            ),
-            event_count=count,
+    window = _minutes(cfg.ACCOUNT_ATTACK_WINDOW_MINUTES)
+    for user, group in _failures(events).groupby("username"):
+        group = group.reset_index(drop=True)
+        for start, end in _find_episodes(list(group["timestamp"]), cfg.ACCOUNT_ATTACK_THRESHOLD, window):
+            rows = group.iloc[start:end + 1]
+            count, ips = len(rows), rows["source_ip"].nunique()
+            severity = "High" if ips >= cfg.ACCOUNT_ATTACK_HIGH_DISTINCT_IPS else "Medium"
+            alerts.append(Alert(
+                rule_id="R2", rule_name="Account under attack", severity=severity,
+                source_ip=None, username=user,
+                first_seen=rows["timestamp"].iloc[0], last_seen=rows["timestamp"].iloc[-1],
+                event_count=count,
+                description=(f"{count} failed logins against '{user}' from {ips} distinct IP(s) "
+                             f"within a {cfg.ACCOUNT_ATTACK_WINDOW_MINUTES}-minute window."),
+                recommendation="Verify the account's recent activity, consider a lockout or forced password reset, and enable MFA.",
+                evidence=_evidence(rows),
+            ))
+    return alerts
+
+
+def detect_success_after_failures(events: pd.DataFrame) -> list[Alert]:
+    """
+    R3: a successful login preceded by >= N failures for the same account
+    from the same IP within the window. Strongest sign of a guessed password,
+    so it is Critical. Requiring the same IP avoids flagging a user who
+    mistyped on one device and then logged in from another.
+    """
+    alerts = []
+    window = _minutes(cfg.SUCCESS_AFTER_FAILURE_WINDOW_MINUTES)
+    failures = _failures(events)
+    successes = events[events["status"] == "success"].sort_values("timestamp", kind="stable")
+    for _, success in successes.iterrows():
+        prior = failures[
+            (failures["username"] == success["username"])
+            & (failures["source_ip"] == success["source_ip"])
+            & (failures["timestamp"] <= success["timestamp"])
+            & (failures["timestamp"] >= success["timestamp"] - window)
+        ]
+        if len(prior) >= cfg.SUCCESS_AFTER_FAILURE_THRESHOLD:
+            alerts.append(Alert(
+                rule_id="R3", rule_name="Success after repeated failures", severity="Critical",
+                source_ip=success["source_ip"], username=success["username"],
+                first_seen=prior["timestamp"].iloc[0], last_seen=success["timestamp"],
+                event_count=len(prior) + 1,
+                description=(f"'{success['username']}' logged in from {success['source_ip']} after "
+                             f"{len(prior)} failed attempts within {cfg.SUCCESS_AFTER_FAILURE_WINDOW_MINUTES} minutes. "
+                             "The account may be compromised."),
+                recommendation="Treat as a likely compromise: reset credentials, terminate active sessions, and review post-login activity.",
+                evidence=_evidence(pd.concat([prior, success.to_frame().T])),
+            ))
+    return alerts
+
+
+def detect_multi_account_ip(events: pd.DataFrame) -> list[Alert]:
+    """R4a: one IP failing against >= N distinct usernames inside the window (password spraying)."""
+    alerts = []
+    window = _minutes(cfg.MULTI_ACCOUNT_IP_WINDOW_MINUTES)
+    for ip, group in _failures(events).groupby("source_ip"):
+        group = group.reset_index(drop=True)
+        times = list(group["timestamp"])
+        flagged: list[tuple[int, int]] = []
+        start = 0
+        for end in range(len(times)):
+            while times[end] - times[start] > window:
+                start += 1
+            if group["username"].iloc[start:end + 1].nunique() >= cfg.MULTI_ACCOUNT_IP_THRESHOLD:
+                if flagged and start <= flagged[-1][1]:
+                    flagged[-1] = (flagged[-1][0], end)
+                else:
+                    flagged.append((start, end))
+        for s, e in flagged:
+            rows = group.iloc[s:e + 1]
+            users = rows["username"].nunique()
+            alerts.append(Alert(
+                rule_id="R4a", rule_name="Multiple accounts from one IP", severity="High",
+                source_ip=ip, username=None,
+                first_seen=rows["timestamp"].iloc[0], last_seen=rows["timestamp"].iloc[-1],
+                event_count=len(rows),
+                description=(f"{ip} failed to log in as {users} different accounts within "
+                             f"{cfg.MULTI_ACCOUNT_IP_WINDOW_MINUTES} minutes (possible password spraying)."),
+                recommendation="Block the IP and check whether any of the targeted accounts later logged in successfully.",
+                evidence=_evidence(rows),
+            ))
+    return alerts
+
+
+def detect_off_hours_logins(events: pd.DataFrame) -> list[Alert]:
+    """R4b: successful logins in [OFF_HOURS_START, OFF_HOURS_END). Grouped per user/IP/day."""
+    alerts = []
+    ok = events[events["status"] == "success"].copy()
+    hours = ok["timestamp"].dt.hour
+    ok = ok[(hours >= cfg.OFF_HOURS_START) & (hours < cfg.OFF_HOURS_END)]
+    if ok.empty:
+        return alerts
+    ok["day"] = ok["timestamp"].dt.date
+    for (user, ip, _day), rows in ok.sort_values("timestamp", kind="stable").groupby(
+        ["username", "source_ip", "day"]
+    ):
+        alerts.append(Alert(
+            rule_id="R4b", rule_name="Off-hours login", severity="Medium",
+            source_ip=ip, username=user,
+            first_seen=rows["timestamp"].iloc[0], last_seen=rows["timestamp"].iloc[-1],
+            event_count=len(rows),
+            description=(f"{len(rows)} successful login(s) by '{user}' from {ip} between "
+                         f"{cfg.OFF_HOURS_START:02d}:00 and {cfg.OFF_HOURS_END:02d}:00."),
+            recommendation="Confirm with the account owner. Expected for scheduled jobs; suspicious for interactive users.",
+            evidence=_evidence(rows),
         ))
     return alerts
+
+
+ALL_RULES = [
+    detect_brute_force_ip,
+    detect_account_targeting,
+    detect_success_after_failures,
+    detect_multi_account_ip,
+    detect_off_hours_logins,
+]
+
+
+def run_all_rules(events: pd.DataFrame) -> list[Alert]:
+    """Run every rule and return alerts sorted by severity, then time."""
+    if events.empty:
+        return []
+    alerts = [a for rule in ALL_RULES for a in rule(events)]
+    return sorted(alerts, key=lambda a: (SEVERITY_ORDER.index(a.severity), a.first_seen))
+
+
+def alerts_to_dataframe(alerts: list[Alert]) -> pd.DataFrame:
+    """Alerts as a DataFrame (empty but well-formed when there are none)."""
+    return pd.DataFrame([asdict(a) for a in alerts], columns=ALERT_COLUMNS)

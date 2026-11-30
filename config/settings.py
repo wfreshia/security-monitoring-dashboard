@@ -5,6 +5,7 @@ Keeping paths, limits, and theme colors in one place means:
   - no "magic numbers" scattered across the codebase
   - one file to review when checking security-relevant limits
 """
+import os
 from pathlib import Path
 
 # --- Paths -----------------------------------------------------------------
@@ -21,10 +22,16 @@ ALLOWED_EXTENSIONS = {".log", ".txt", ".csv"}
 MAX_UPLOAD_SIZE_MB = 5
 MAX_UPLOAD_SIZE_BYTES = MAX_UPLOAD_SIZE_MB * 1024 * 1024
 MAX_LINES_PER_FILE = 100_000
+MAX_SAVED_ANALYSES = 50      # refuse to save beyond this, so the database cannot grow without bound
+
+# --- Public demo mode ------------------------------------------------------
+# Set the environment variable SOC_PUBLIC_DEMO=1 on a public deployment. Saving is then disabled,
+# so one visitor's uploaded log can never be listed, opened or deleted by another visitor.
+PUBLIC_DEMO = os.environ.get("SOC_PUBLIC_DEMO", "").strip().lower() in {"1", "true", "yes"}
 
 # --- Application metadata --------------------------------------------------
 APP_NAME = "SOC Monitor"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.1.0"
 APP_DISCLAIMER = (
     "Simulated educational project. Not a production SIEM. "
     "All data is fictional."

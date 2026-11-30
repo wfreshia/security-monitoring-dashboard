@@ -132,6 +132,29 @@ this line is complete garbage
 """
 
 
+MALFORMED_CSV_SAMPLE = """\
+timestamp,ip_address,username,event_type
+2026-03-14 09:00:01,192.0.2.10,alice,LOGIN_SUCCESS
+2026-03-14 09:05:12,999.999.1.1,bob,LOGIN_FAILED
+2026-13-45 09:06:00,192.0.2.11,carol,LOGIN_FAILED
+2026-03-14 09:07:30,192.0.2.12,dave,LOGIN_LOCKED
+2026-03-14 09:08:00,192.0.2.13,erin
+2026-03-14 09:08:30,192.0.2.14,bad user!,LOGIN_FAILED
+2026-03-14 09:09:15,192.0.2.13,erin,LOGIN_FAILED
+"""
+
+
+def _csv_rows(entries: list[Entry]) -> list[str]:
+    """Convert sshd-style sample lines to the structured CSV format (same events)."""
+    from parsing.log_parser import parse_line   # local import: only the CSV samples need it
+    rows = ["timestamp,ip_address,username,event_type"]
+    for _, line in entries:
+        e = parse_line(line)
+        kind = "LOGIN_SUCCESS" if e.status == "success" else "LOGIN_FAILED"
+        rows.append(f"{e.timestamp:%Y-%m-%d %H:%M:%S},{e.source_ip},{e.username},{kind}")
+    return rows
+
+
 def _write(path: Path, lines: list[str]) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -150,6 +173,11 @@ def main() -> None:
     combined.sort()
     _write(SAMPLE_LOGS_DIR / "all_scenarios.log", [line for _, line in combined])
     print(f"  all_scenarios.log: {len(combined)} events")
+
+    _write(SAMPLE_LOGS_DIR / "all_scenarios.csv", _csv_rows(combined))
+    print(f"  all_scenarios.csv: {len(combined)} events (CSV format)")
+    (SAMPLE_LOGS_DIR / "malformed_sample.csv").write_text(MALFORMED_CSV_SAMPLE, encoding="utf-8")
+    print("  malformed_sample.csv: 7 rows (5 intentionally broken)")
 
     (SAMPLE_LOGS_DIR / "malformed_sample.log").write_text(MALFORMED_SAMPLE, encoding="utf-8")
     print("  malformed_sample.log: 7 lines (5 intentionally broken)")
